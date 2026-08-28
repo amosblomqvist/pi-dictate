@@ -142,13 +142,27 @@ const LANGUAGE_CODES: Record<string, string> = {
   "zh-TW": "Chinese (Traditional)",
 };
 
-/** Read `dictate.language` out of a pi settings.json file (null if absent/unreadable). */
+/**
+ * Read the dictation language out of a pi settings.json file. Accepts both shapes:
+ *   { "dictate": { "language": "tr" } }  ← nested (recommended: merges across global/project)
+ *   { "dictate.language": "tr" }           ← flat dotted key (also accepted)
+ * Returns null if absent/unreadable/invalid.
+ */
 const readSettingsLanguage = (settingsPath: string): string | null => {
   try {
     if (!existsSync(settingsPath)) return null;
-    const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as { dictate?: { language?: unknown } };
-    const code = settings?.dictate?.language;
-    return typeof code === "string" && code.trim().length > 0 ? code.trim() : null;
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+      dictate?: { language?: unknown };
+      [key: string]: unknown;
+    };
+    const nested = settings.dictate?.language;
+    const flat = settings["dictate.language"];
+    const code = typeof nested === "string" && nested.trim()
+      ? nested
+      : typeof flat === "string" && flat.trim()
+        ? flat
+        : null;
+    return code ? code.trim() : null;
   } catch (e: any) {
     dbg(`settings read failed (${settingsPath}): ${e?.message ?? e}`);
     return null;

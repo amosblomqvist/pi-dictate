@@ -69,6 +69,13 @@ active code is resolved fresh on every `alt+m`, in precedence order:
    everywhere.
 4. **Default** — `en-US`.
 
+In settings files, the nested shape above is recommended (it merges cleanly
+across global/project), but a flat dotted key also works:
+
+```json
+{ "dictate.language": "tr" }
+```
+
 While recording, the status row shows the active non-default language
 (`● ▂▃▅ listening… (tr)`). The `/dictate-lang` command doubles as a status
 check — run it with no argument to see the current effective language and
