@@ -11,6 +11,7 @@ Minimal voice dictation for pi. No floating bubbles, no menu bar app, no notific
 - **Start guard:** if no input field is focused when you press `alt+m`, dictation doesn't start and a notification explains why.
 - **Live feedback:** while recording, the status row shows a red `●` plus a real-time mic-level meter (`● ▂▅▇ listening…`) — instant confirmation your mic is live. On stop it flips to a `finalizing…` spinner.
 - **Backend:** Deepgram Nova-3 streaming
+- **Language:** pick the transcription language per session (`/dictate-lang tr`) or via `settings.json` — see [Language](#language).
 - **What's "real-time":** audio is transcribed *while you talk*; the finalized text is inserted in one shot when you stop. Stop-to-display latency is typically ~300-500ms.
 
 [![dictate demo](assets/dictate.png)](https://www.youtube.com/watch?v=gYxZt9Qe0fk)
@@ -52,12 +53,45 @@ Run `/reload` in pi after first install (or after editing `index.ts`) to pick up
 - On stop, the extension sends `{"type": "CloseStream"}`, waits for the server to flush, and concatenates all finals. (If Deepgram never closes the socket, a 3s timeout forces finalization.)
 - **Focus-aware delivery:** the extension captures pi's `TUI` instance once (via an invisible zero-height widget) and installs a `tui.addInputListener` handler — listeners run *before* the focused component, which is why `alt+m` works inside dialogs (extension shortcuts are otherwise only matched by the main editor). Kitty-protocol key **release/repeat** events are filtered out, so one physical press toggles exactly once. On stop it inspects `tui.focusedComponent`: editor-like components (anything with `getText`/`setText`, including popups' inner `.editor`) get a direct append; opaque components get the text as synthetic keystrokes routed by their own focus logic.
 
+## Language
+
+By default dictation transcribes **English (US)**. Deepgram supports [dozens of
+languages](https://developers.deepgram.com/docs/language-parameter) — Turkish
+(`tr`), German (`de`), French (`fr`), Spanish (`es`), Japanese (`ja`), etc. The
+active code is resolved fresh on every `alt+m`, in precedence order:
+
+1. **Per-session override** — `/dictate-lang <code>` (e.g. `/dictate-lang tr`
+   for Turkish). The choice is stored **inside the session file**, so it
+   survives `/resume` and pi restarts. Isolated from other sessions.
+2. **Project settings** — `.pi/settings.json`, applies to that project only:
+   ```json
+   { "dictate": { "language": "tr" } }
+   ```
+3. **Global settings** — `~/.pi/agent/settings.json`, same shape, applies
+   everywhere.
+4. **Default** — `en-US`.
+
+While recording, the status row shows the active non-default language
+(`● ▂▃▅ listening… (tr)`). The `/dictate-lang` command doubles as a status
+check — run it with no argument to see the current effective language and
+where it came from (session override / project settings / global settings /
+default). `/dictate-lang clear` (or `reset`/`unset`) drops the session
+override and falls back to whatever settings.json says.
+
+Use any Deepgram language code — `tr`, `de`, `fr`, `es`, `en-GB`, `pt-BR`,
+`zh-CN`, … — the command menu autocompletes the Nova-3 catalog. Unsupported
+codes are rejected by Deepgram and surface as the usual WebSocket error
+notification.
+
 ## Customizing
 
 All knobs are at the top of `index.ts`:
 
 - **Hotkey:** change the `Key.alt("m")` / `Key.alt("n")` references near the bottom (the input listener `onGlobalInput` and the fallback `pi.registerShortcut` calls).
-- **Model:** edit `DG_URL` — swap `model=nova-3` for `nova-2`, `enhanced`, etc.
+- **Language:** per-session `/dictate-lang <code>`, or `dictate.language` in
+  global/project `settings.json` — see [Language](#language). The `DEFAULT_LANGUAGE`
+  constant is the fallback when nothing is configured.
+- **Model:** edit `buildDgUrl` — swap `model=nova-3` for `nova-2`, `enhanced`, etc.
 - **Endpointing (how long a silence ends an utterance):** `endpointing=300` in the URL. Lower = faster finals, more fragmentation. Higher = slower finals, more coherent chunks.
 - **Smart formatting / punctuation:** toggle `smart_format` and `punctuate` in the URL.
 - **Level meter:** `METER_CELLS` (width in bars), `METER_TICK_MS` (update rate), `METER_FLOOR_DB` / `METER_CEILING_DB` (loudness range mapped to empty/full bars).

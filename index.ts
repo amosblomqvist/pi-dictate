@@ -32,10 +32,12 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, isKeyRelease, isKeyRepeat } from "@earendil-works/pi-tui";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 // Optional forensic logging: run pi with DICTATE_DEBUG=1 to append timestamped
 // lifecycle events (listener hits, toggles, ws open/error/close with their
@@ -50,15 +52,17 @@ const dbg = (msg: string) => {
 
 // Deepgram streaming endpoint. Tuning notes:
 //   model=nova-3        — flagship, sub-300ms latency, best accuracy
+//   language=<code>     — transcription language (tr, de, fr, es, en-US, ...)
 //   encoding=linear16   — raw 16-bit PCM (what sox/rec gives us with -e signed-integer -b 16)
 //   sample_rate=16000   — 16kHz mono is the standard low-bandwidth STT format
 //   interim_results=false — we only want finals, never partials
 //   smart_format=true   — formats numbers, dates, currencies nicely
 //   punctuate=true      — adds commas/periods/question marks
 //   endpointing=300     — 300ms of silence ends an utterance (faster finals)
-const DG_URL =
+const buildDgUrl = (language: string) =>
   "wss://api.deepgram.com/v1/listen" +
   "?model=nova-3" +
+  `&language=${encodeURIComponent(language)}` +
   "&encoding=linear16" +
   "&sample_rate=16000" +
   "&channels=1" +
@@ -66,6 +70,110 @@ const DG_URL =
   "&smart_format=true" +
   "&punctuate=true" +
   "&endpointing=300";
+
+// ── Language selection ────────────────────────────────────────────────────
+// Deepgram transcribes in whatever language the `language` URL parameter
+// names. The code is resolved fresh on every dictation start, in precedence
+// order:
+//
+//   1. Session override — set with `/dictate-lang <code>`. Persisted as a
+//      custom session entry ("dictate.lang"), so it survives `/resume` and
+//      pi restarts.
+//   2. Project settings  —  `{CONFIG_DIR_NAME}/settings.json` → { "dictate": { "language": "tr" } }
+//   3. Global settings   —  `~/.pi/agent/settings.json` → same shape
+//   4. Deepgram default  —  en-US
+const DEFAULT_LANGUAGE = "en-US";
+const LANGUAGE_ENTRY_CUSTOM_TYPE = "dictate.lang";
+
+/** Deepgram Nova-3 language codes (best-effort catalog; other codes also work). */
+const LANGUAGE_CODES: Record<string, string> = {
+  "en-US": "English (US) — default",
+  "en-GB": "English (UK)",
+  "en-AU": "English (Australia)",
+  "en-IN": "English (India)",
+  "en-NZ": "English (New Zealand)",
+  "en-GH": "English (Ghana)",
+  "en-KE": "English (Kenya)",
+  "en-NG": "English (Nigeria)",
+  "en-PH": "English (Philippines)",
+  "en-TZ": "English (Tanzania)",
+  "en-ZA": "English (South Africa)",
+  ar: "Arabic",
+  bg: "Bulgarian",
+  ca: "Catalan",
+  cs: "Czech",
+  da: "Danish",
+  de: "German",
+  el: "Greek",
+  es: "Spanish",
+  et: "Estonian",
+  fa: "Persian",
+  fi: "Finnish",
+  fr: "French",
+  he: "Hebrew",
+  hi: "Hindi",
+  hr: "Croatian",
+  hu: "Hungarian",
+  id: "Indonesian",
+  it: "Italian",
+  ja: "Japanese",
+  ko: "Korean",
+  lt: "Lithuanian",
+  lv: "Latvian",
+  ms: "Malay",
+  nl: "Dutch",
+  no: "Norwegian",
+  pl: "Polish",
+  pt: "Portuguese",
+  ro: "Romanian",
+  ru: "Russian",
+  sk: "Slovak",
+  sl: "Slovenian",
+  sr: "Serbian",
+  sv: "Swedish",
+  sw: "Swahili",
+  ta: "Tamil",
+  te: "Telugu",
+  th: "Thai",
+  tr: "Turkish",
+  uk: "Ukrainian",
+  vi: "Vietnamese",
+  "zh-CN": "Chinese (Simplified)",
+  "zh-TW": "Chinese (Traditional)",
+};
+
+/** Read `dictate.language` out of a pi settings.json file (null if absent/unreadable). */
+const readSettingsLanguage = (settingsPath: string): string | null => {
+  try {
+    if (!existsSync(settingsPath)) return null;
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as { dictate?: { language?: unknown } };
+    const code = settings?.dictate?.language;
+    return typeof code === "string" && code.trim().length > 0 ? code.trim() : null;
+  } catch (e: any) {
+    dbg(`settings read failed (${settingsPath}): ${e?.message ?? e}`);
+    return null;
+  }
+};
+
+/**
+ * Read the per-session override persisted by `/dictate-lang`. Scans custom
+ * session entries, newest first — the last entry wins, and an entry with no
+ * string code (the "clear" marker) means "no session override".
+ */
+const readSessionLanguage = (ctx: ExtensionContext): string | null => {
+  try {
+    const entries = ctx.sessionManager.getEntries();
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.type !== "custom" || entry.customType !== LANGUAGE_ENTRY_CUSTOM_TYPE) continue;
+      const code = (entry.data as { code?: unknown } | undefined)?.code;
+      return typeof code === "string" ? code : null;
+    }
+  } catch (e: any) {
+    dbg(`session language read failed: ${e?.message ?? e}`);
+  }
+  return null;
+};
 
 type State = "idle" | "recording" | "stopping";
 
@@ -153,6 +261,8 @@ export default function (pi: ExtensionAPI) {
   let meterTimer: NodeJS.Timeout | null = null;
   let meter: number[] = new Array(METER_CELLS).fill(0);
   let currentLevel = 0;
+  // Language the CURRENT dictation session was started with (for status display).
+  let currentLanguage = DEFAULT_LANGUAGE;
 
   const setStatus = (msg: string | undefined) => {
     if (!activeCtx) return;
@@ -185,7 +295,8 @@ export default function (pi: ExtensionAPI) {
     // ASCII, swap the glyph for "O".)
     const render = () => {
       const dot = activeCtx?.ui.theme.fg("error", "●") ?? "●";
-      setStatus(`${dot} ${meter.map(rmsToBlock).join("")} listening…`);
+      const lang = currentLanguage !== DEFAULT_LANGUAGE ? ` (${currentLanguage})` : "";
+      setStatus(`${dot} ${meter.map(rmsToBlock).join("")} listening…${lang}`);
     };
     render();
     meterTimer = setInterval(() => {
@@ -300,6 +411,17 @@ export default function (pi: ExtensionAPI) {
     cancelled = false;
   };
 
+  /** Resolve the effective dictation language: session → project settings → global settings → default. */
+  const resolveLanguage = (ctx: ExtensionContext): string => {
+    const sessionLang = readSessionLanguage(ctx);
+    if (sessionLang) return sessionLang;
+    const projectLang = readSettingsLanguage(join(ctx.cwd, CONFIG_DIR_NAME, "settings.json"));
+    if (projectLang) return projectLang;
+    const globalLang = readSettingsLanguage(join(getAgentDir(), "settings.json"));
+    if (globalLang) return globalLang;
+    return DEFAULT_LANGUAGE;
+  };
+
   const startDictation = (ctx: ExtensionContext) => {
     const apiKey = process.env.DEEPGRAM_API_KEY;
     if (!apiKey) {
@@ -313,7 +435,9 @@ export default function (pi: ExtensionAPI) {
     cancelled = false;
     state = "recording";
     const myGeneration = ++generation;
-    dbg(`start (gen ${myGeneration})`);
+    const language = resolveLanguage(ctx);
+    currentLanguage = language;
+    dbg(`start (gen ${myGeneration}) lang=${language}`);
     startMeter();
 
     // Spawn sox `rec` to capture 16kHz / 16-bit / mono PCM to stdout.
@@ -364,7 +488,7 @@ export default function (pi: ExtensionAPI) {
     // Open Deepgram WebSocket. Auth via subprotocol (portable across Node native
     // WebSocket and browsers): `new WebSocket(url, ["token", API_KEY])`.
     try {
-      ws = new WebSocket(DG_URL, ["token", apiKey]);
+      ws = new WebSocket(buildDgUrl(language), ["token", apiKey]);
     } catch (e: any) {
       ctx.ui.notify(`Deepgram WS failed: ${e.message}`, "error");
       cleanup();
@@ -537,6 +661,56 @@ export default function (pi: ExtensionAPI) {
     description: "Cancel voice dictation (discard transcript)",
     handler: async () => {
       cancelDictation();
+    },
+  });
+
+  // Language control: `/dictate-lang <code>` switches the transcription
+  // language for THIS session. The choice is persisted as a custom session
+  // entry, so it survives `/resume` and pi restarts. Bare `/dictate-lang`
+  // reports the current effective language; `/dictate-lang clear` drops the
+  // session override (back to settings.json / default).
+  pi.registerCommand("dictate-lang", {
+    description:
+      "Voice dictation language for this session — e.g. /dictate-lang tr. No arg: show current. clear: drop session override",
+    getArgumentCompletions: (prefix) => {
+      const p = prefix.trim().toLowerCase();
+      return Object.entries(LANGUAGE_CODES)
+        .filter(([code]) => !p || code.toLowerCase().startsWith(p))
+        .map(([value, label]) => ({ value, label: value, description: label }));
+    },
+    handler: async (args, ctx) => {
+      const arg = args.trim().toLowerCase();
+      if (!arg) {
+        // Report the current effective language and where it came from.
+        const sessionLang = readSessionLanguage(ctx);
+        const projectLang = readSettingsLanguage(join(ctx.cwd, CONFIG_DIR_NAME, "settings.json"));
+        const globalLang = readSettingsLanguage(join(getAgentDir(), "settings.json"));
+        const source = sessionLang
+          ? "session override"
+          : projectLang
+            ? "project settings"
+            : globalLang
+              ? "global settings"
+              : "default";
+        ctx.ui.notify(`Dictation language: ${resolveLanguage(ctx)} (${source})`, "info");
+        return;
+      }
+      if (arg === "clear" || arg === "reset" || arg === "unset") {
+        pi.appendEntry(LANGUAGE_ENTRY_CUSTOM_TYPE, { code: null });
+        ctx.ui.notify(`Dictation session override cleared — language: ${resolveLanguage(ctx)}`, "info");
+        return;
+      }
+      // Format gate: BCP-47-ish (tr, en-US, zh-CN, ...). Any code we don't
+      // know is still forwarded — Deepgram validates and errors via the WS.
+      if (!/^[a-z]{2,3}(-[a-zA-Z]{2,8})?$/.test(arg)) {
+        ctx.ui.notify(`Invalid language code "${arg}" — e.g. tr, en-US, de, ja, zh-CN`, "error");
+        return;
+      }
+      pi.appendEntry(LANGUAGE_ENTRY_CUSTOM_TYPE, { code: arg });
+      ctx.ui.notify(
+        `Dictation language set to ${arg} for this session${LANGUAGE_CODES[arg] ? ` (${LANGUAGE_CODES[arg]})` : ""} — takes effect on next alt+m`,
+        "info",
+      );
     },
   });
 
